@@ -94,7 +94,7 @@ impl Editor {
         // Plugin.GridSize / GetJoinMode read the editor's toolbar settings
         // (Play keeps them current while it runs).
         if self.game.play.is_none() {
-            rustudio_engine::runtime::domains::testing::set_editor_state(rustudio_engine::runtime::domains::testing::EditorState {
+            let state = rustudio_engine::runtime::domains::testing::EditorState {
                 snap_move: self.game.snap_move,
                 move_inc: self.game.move_inc,
                 snap_rotate: self.game.snap_rotate,
@@ -102,7 +102,14 @@ impl Editor {
                 local_space: self.game.local_space,
                 collisions: self.collisions,
                 join_surfaces: self.join_surfaces,
-            });
+            };
+            // This is a write lock on a global that plugin threads read. The
+            // toolbar settings change when the person touches them, not sixty
+            // times a second, so only take the lock when the value differs.
+            if self.last_editor_state != Some(state) {
+                rustudio_engine::runtime::domains::testing::set_editor_state(state);
+                self.last_editor_state = Some(state);
+            }
         }
         // GetSelectedRibbonTool reads the editor's tool; while a plugin is
         // the active tool it keeps the last ribbon tool.

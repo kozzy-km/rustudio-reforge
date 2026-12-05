@@ -50,6 +50,72 @@ pub(crate) fn scene_hdr_alpha_format(caps: &crate::gpu_caps::GpuCaps) -> wgpu::T
 /// ...and the post pass writes display values (gamma 2.0) here.
 const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// How many consecutive calm frames must ask for a new size before the
+/// viewport's textures are rebuilt. A chrome animation (the ribbon height
+/// chase, a separator drag, the keyboard sliding in) changes the rect every
+/// frame; rebuilding each time reallocates every scene texture and bind group,
+/// which is the stall that drops the animated header's frame rate. The image
+/// stretches to the moving rect meanwhile and snaps to the real size once.
+const RESIZE_SETTLE_FRAMES: u16 = 3;
+/// A size this far from the held one (by area) is a real layout change — an
+/// orientation flip, a window maximised — not a chase. Rebuild at once rather
+/// than stretch something that would be visibly wrong.
+const RESIZE_MAX_AREA_RATIO: f32 = 2.0;
+
+/// What to render at this frame: the requested size, or the held one.
+///
+/// Pure so the policy is testable without a device. `held` is `None` before the
+/// first frame. `pending` carries (size, samples, consecutive frames) across
+/// calls and is updated in place.
+fn settled_size(
+    held: Option<([u32; 2], u32)>,
+    want: [u32; 2],
+    samples: u32,
+    chrome_animating: bool,
+    pending: &mut Option<([u32; 2], u32, u16)>,
+) -> [u32; 2] {
+    let Some((held_size, held_samples)) = held else {
+        // Nothing to hold yet: the first frame has to build.
+        *pending = None;
+        return want;
+    };
+    if held_size == want && held_samples == samples {
+        *pending = None;
+        return want;
+    }
+    // While the chrome is moving, hold no matter how long it takes: the size is
+    // not settled and every rebuild would be thrown away next frame.
+    if chrome_animating {
+        *pending = None;
+        return held_size;
+    }
+    let area = |s: [u32; 2]| s[0] as f32 * s[1] as f32;
+    let held_area = area(held_size);
+    let ratio = if held_area > 0.0 { area(want) / held_area } else { 1.0 };
+    // A different sample count is a quality change, not a resize: it needs new
+    // pipelines anyway, so waiting buys nothing.
+    if held_samples != samples || ratio > RESIZE_MAX_AREA_RATIO || ratio < 1.0 / RESIZE_MAX_AREA_RATIO {
+        *pending = None;
+        return want;
+    }
+    match *pending {
+        Some((p, ps, n)) if p == want && ps == samples => {
+            let n = n.saturating_add(1);
+            if n >= RESIZE_SETTLE_FRAMES {
+                *pending = None;
+                want
+            } else {
+                *pending = Some((want, samples, n));
+                held_size
+            }
+        }
+        _ => {
+            *pending = Some((want, samples, 1));
+            held_size
+        }
+    }
+}
+
 /// C: bytes a viewport texture occupies, from the description it was made
 /// with (so no wgpu getter is needed, and the figure is exact rather than a
 /// guess from the resolution). Depth formats are not copyable, so
@@ -58,6 +124,9 @@ const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 fn texture_bytes(format: wgpu::TextureFormat, size: [u32; 2], samples: u32, mips: u32) -> u64 {
     let bpp: u64 = match format {
         wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm | wgpu::TextureFormat::Stencil8 => 1,
+        // Two 8-bit channels. The material emission array is Rg8Unorm, and
+        // counting it as 4 B/px overstated that array by half again.
+        wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => 2,
         wgpu::TextureFormat::Rgba16Float => 8,
         wgpu::TextureFormat::Rgba32Float => 16,
         wgpu::TextureFormat::Depth32FloatStencil8 => 5,
@@ -1754,6 +1823,26 @@ impl MaterialArrays {
             params,
             params_buf,
         }
+    }
+
+    /// GPU bytes of the three arrays, every layer and mip level included.
+    /// Albedo and surface are RGBA8, emission Rg8; `texture_bytes` is the one
+    /// place that knows what a format costs.
+    fn gpu_bytes(&self) -> u64 {
+        let side = self.size.max(1);
+        let layers = u64::from(self.capacity.max(1));
+        let mips = mip_levels(side, side);
+        let one = |format| texture_bytes(format, [side, side], 1, mips);
+        layers
+            * (one(wgpu::TextureFormat::Rgba8Unorm)
+                + one(wgpu::TextureFormat::Rgba8Unorm)
+                + one(wgpu::TextureFormat::Rg8Unorm))
+    }
+
+    /// RAM bytes of the retained CPU copies (the colour preview chains).
+    fn cpu_bytes(&self) -> u64 {
+        self.cpu.iter().map(|m| m.preview.len() as u64).sum::<u64>()
+            + (self.params.len() * std::mem::size_of::<[f32; 4]>()) as u64
     }
 
     /// Copies `from`'s first `layers` layers (every mip) into these arrays.
@@ -3797,6 +3886,11 @@ pub struct Renderer {
     postfx: crate::postfx::PostFx,
     last_postfx: crate::postfx::PostFxParams,
     pub defer_postfx: bool,
+    /// Set by the viewport while the chrome is animating: the rect is moving,
+    /// so the target is held and the image stretches until the motion stops.
+    pub chrome_animating: bool,
+    /// (size, samples, consecutive calm frames) of a resize being waited out.
+    resize_pending: Option<([u32; 2], u32, u16)>,
     shadow: Option<wgpu::RenderPipeline>,
     shadow_cutout: Option<wgpu::RenderPipeline>,
     /// Each sun cascade's static casters, kept between redraws (SunCache).
@@ -3902,6 +3996,11 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     /// Texture bind groups; index 0 is plain white.
     textures: Vec<wgpu::BindGroup>,
+    /// GPU bytes behind each slot above, mip chains included. The loose-pixel
+    /// counter only sees decoded pixels *before* upload, so once a texture was
+    /// uploaded and its CPU copy released it counted as nothing -- which is how
+    /// the largest pool on a textured place ended up inside "unattributed".
+    texture_slot_bytes: Vec<u64>,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     /// See-through draws in Studio's encoded blend (SeeThrough).
@@ -4757,6 +4856,8 @@ impl Renderer {
             postfx: crate::postfx::PostFx::new(device, queue, scene_hdr_format(&caps), scene_hdr_alpha_format(&caps), DISPLAY_FORMAT, caps.r16_float_rt),
             last_postfx: crate::postfx::PostFxParams::default(),
             defer_postfx: false,
+            chrome_animating: false,
+            resize_pending: None,
             world_gui: [None, None, None],
             highlight: [None, None, None],
             adorn: [None, None, None],
@@ -4822,6 +4923,7 @@ impl Renderer {
             tex_layout,
             sampler,
             textures: Vec::new(),
+            texture_slot_bytes: Vec::new(),
             pending_upload_bytes: 0,
             black_view,
             instance_buf: Self::make_buf(
@@ -5158,6 +5260,8 @@ impl Renderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             &mips,
         );
+        let mask_bytes = mask.map_or(0, |(w, h, _)| u64::from(w) * u64::from(h) * 4);
+        let slot_bytes = mips.len() as u64 + surface_mips.len() as u64 + mask_bytes;
         let uploaded = mips.len() + surface_mips.len() + mask.map_or(0, |(_, _, px)| px.len());
         self.pending_upload_bytes += uploaded;
         if self.pending_upload_bytes >= 32 * 1024 * 1024 {
@@ -5196,10 +5300,16 @@ impl Renderer {
         if let Some(i) = REUSE_TEXTURE_SLOT.with(|c| c.take()) {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
+                // The old textures in this slot are dropped with the old bind
+                // group, so their bytes go with them.
+                if let Some(b) = self.texture_slot_bytes.get_mut(i as usize) {
+                    *b = slot_bytes;
+                }
                 return i;
             }
         }
         self.textures.push(bg);
+        self.texture_slot_bytes.push(slot_bytes);
         (self.textures.len() - 1) as u32
     }
 
@@ -6123,6 +6233,13 @@ impl Renderer {
         self.target.as_ref().map(|t| t.bytes).unwrap_or(0)
     }
 
+    /// The size the viewport is actually rendering at, which is not the size
+    /// that was asked for while a resize is being waited out. The HUD and the
+    /// pixel budget read this so they report what was drawn, not what was asked.
+    pub fn target_size(&self) -> [u32; 2] {
+        self.target.as_ref().map(|t| t.size).unwrap_or([0, 0])
+    }
+
     /// GPU bytes the mesh slabs hold. Reported beside the render targets so the
     /// Dev Log's memory breakdown covers what the renderer allocated, rather
     /// than leaving the largest GPU pools inside "unattributed".
@@ -6130,10 +6247,46 @@ impl Renderer {
         self.pool.bytes()
     }
 
+    /// GPU bytes of every uploaded part texture, mip chains, SurfaceAppearance
+    /// maps and emissive masks included.
+    pub fn part_texture_bytes(&self) -> u64 {
+        self.texture_slot_bytes.iter().sum()
+    }
+
+    /// GPU bytes of the Studio material arrays (albedo, surface, emission).
+    pub fn material_gpu_bytes(&self) -> u64 {
+        self.materials.gpu_bytes()
+    }
+
+    /// RAM bytes of the material packs' retained colour previews and constants.
+    pub fn material_cpu_bytes(&self) -> u64 {
+        self.materials.cpu_bytes()
+    }
+
+    /// GPU bytes of the terrain and decoration-grass vertex buffers, including
+    /// the recycled ones held for brush edits.
+    pub fn terrain_bytes(&self) -> u64 {
+        let chunks = self.terrain_chunks.values().map(|c| c.capacity).sum::<u64>();
+        let grass = self.terrain_grass.values().map(|c| c.capacity).sum::<u64>();
+        let pooled = self.terrain_buf_pool.iter().map(|(_, b)| *b).sum::<u64>();
+        chunks + grass + pooled
+    }
+
+    /// GPU bytes of the per-frame and static instance buffers.
+    pub fn instance_bytes(&self) -> u64 {
+        ((self.instance_cap + self.static_cap) * std::mem::size_of::<InstanceRaw>()) as u64
+    }
+
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
             return self.ensure_pipelines(rs, samples);
         }
+        // Everything below remakes every scene texture and bind group. Timed and
+        // counted so a Dev Log capture states plainly how many times the target
+        // was rebuilt and what one costs -- the number that says whether the
+        // settle policy is holding, instead of leaving it to inference.
+        let _rebuild = rustudio_core::bench::scope("r_target_rebuild");
+        rustudio_core::bench::add("count: target rebuilds", 1.0, 1);
         if !self.ensure_pipelines(rs, samples) {
             return false;
         }
@@ -6485,6 +6638,10 @@ impl Renderer {
         if !self.caps.sampled_msaa() {
             samples = 1;
         }
+        // Hold the target while the rect is moving, and wait a resize out
+        // before rebuilding: one rebuild per settled layout, not one per frame.
+        let held = self.target.as_ref().map(|t| (t.size, t.samples));
+        let size = settled_size(held, size, samples, self.chrome_animating, &mut self.resize_pending);
         if !self.ensure_target(rs, size, samples) {
             self.defer_postfx = false;
             return None;
@@ -9162,6 +9319,11 @@ impl Renderer {
         self.clear_terrain();
         self.sky_base_raw = None;
         self.textures.truncate(1);
+        // Slot 0 is plain white and holds no texture of its own.
+        self.texture_slot_bytes.truncate(1);
+        if let Some(b) = self.texture_slot_bytes.first_mut() {
+            *b = 0;
+        }
         self.meshes.truncate(BUILTIN_MESHES);
         self.pool.slabs.clear();
         self.pool.pending.clear();
@@ -10599,5 +10761,198 @@ mod target_bytes_tests {
         let ssao = texture_bytes(F::Rgba16Float, half, 1, 1) * 3;
         let total = msaa_colour + msaa_depth + see + depth + hdr + copies + ssao;
         assert!(total > 10 * MB && total < 40 * MB, "{} bytes", total);
+    }
+}
+
+/// The resize policy. A chrome animation used to rebuild every scene texture
+/// once per frame; these pin that it now rebuilds once per settled layout.
+#[cfg(test)]
+mod resize_settle_tests {
+    use super::{settled_size, RESIZE_MAX_AREA_RATIO, RESIZE_SETTLE_FRAMES};
+
+    const HELD: [u32; 2] = [1127, 340];
+
+    fn step(
+        held: Option<([u32; 2], u32)>,
+        want: [u32; 2],
+        anim: bool,
+        pending: &mut Option<([u32; 2], u32, u16)>,
+    ) -> [u32; 2] {
+        settled_size(held, want, 1, anim, pending)
+    }
+
+    #[test]
+    fn the_first_frame_builds_at_the_size_asked_for() {
+        let mut p = None;
+        assert_eq!(step(None, HELD, false, &mut p), HELD);
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn an_unchanged_size_never_waits() {
+        let mut p = None;
+        assert_eq!(step(Some((HELD, 1)), HELD, false, &mut p), HELD);
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn a_moving_rect_holds_for_as_long_as_it_moves() {
+        let mut p = None;
+        // The ribbon chase: a different height every frame, for 20 frames.
+        for h in 300..320 {
+            let got = step(Some((HELD, 1)), [1127, h], true, &mut p);
+            assert_eq!(got, HELD, "held while animating at h={h}");
+        }
+        assert!(p.is_none(), "nothing to settle while it is still moving");
+    }
+
+    #[test]
+    fn a_calm_resize_rebuilds_once_after_the_settle_window() {
+        let mut p = None;
+        let want = [1127, 300];
+        for i in 1..RESIZE_SETTLE_FRAMES {
+            assert_eq!(step(Some((HELD, 1)), want, false, &mut p), HELD, "frame {i}");
+        }
+        assert_eq!(step(Some((HELD, 1)), want, false, &mut p), want, "the settle frame");
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn a_size_that_changes_again_restarts_the_window() {
+        let mut p = None;
+        assert_eq!(step(Some((HELD, 1)), [1127, 320], false, &mut p), HELD);
+        assert_eq!(step(Some((HELD, 1)), [1127, 310], false, &mut p), HELD);
+        assert_eq!(step(Some((HELD, 1)), [1127, 310], false, &mut p), HELD);
+        // Only two consecutive frames at 310 so far: still held.
+        assert_eq!(step(Some((HELD, 1)), [1127, 310], false, &mut p), [1127, 310]);
+    }
+
+    #[test]
+    fn a_real_layout_change_is_not_stretched() {
+        let mut p = None;
+        // A window maximised or restored: far outside the area ratio, so
+        // stretching the held image would be visibly wrong. Rebuild at once.
+        let big = [2254, 680];
+        assert_eq!(step(Some((HELD, 1)), big, false, &mut p), big);
+        assert!(p.is_none());
+        let small = [563, 170];
+        assert_eq!(step(Some((HELD, 1)), small, false, &mut p), small);
+        assert!(RESIZE_MAX_AREA_RATIO > 1.0);
+    }
+
+    #[test]
+    fn a_sample_count_change_rebuilds_at_once() {
+        let mut p = None;
+        // MSAA needs new pipelines anyway; waiting buys nothing.
+        assert_eq!(settled_size(Some((HELD, 1)), HELD, 4, false, &mut p), HELD);
+        assert!(p.is_none());
+        let mut p = None;
+        assert_eq!(settled_size(Some((HELD, 4)), [1127, 300], 1, false, &mut p), [1127, 300]);
+    }
+
+    #[test]
+    fn a_full_tab_switch_costs_exactly_one_rebuild() {
+        // The whole sequence: calm, 12 frames of chase, calm again. Count the
+        // frames that would call ensure_target with a different size.
+        let mut p = None;
+        let mut held = HELD;
+        let mut rebuilds = 0;
+        let mut observe = |size: [u32; 2], anim: bool, rebuilds: &mut u32| {
+            let got = step(Some((held, 1)), size, anim, &mut p);
+            if got != held {
+                *rebuilds += 1;
+                held = got;
+            }
+        };
+        observe(HELD, false, &mut rebuilds);
+        for h in [332, 324, 316, 310, 306, 303, 301, 300, 300, 300, 300, 300] {
+            observe([1127, h], true, &mut rebuilds);
+        }
+        for _ in 0..6 {
+            observe([1127, 300], false, &mut rebuilds);
+        }
+        assert_eq!(rebuilds, 1, "one rebuild per settled layout, not one per frame");
+        assert_eq!(held, [1127, 300], "and it ends at the exact size asked for");
+    }
+}
+
+/// The pools that scale with the place, which used to sit inside
+/// "unattributed": 294.1 MB of a 413.5 MB phone capture with every named row
+/// near zero. These pin the arithmetic the new rows report.
+#[cfg(test)]
+mod gpu_pool_bytes_tests {
+    use super::{mip_levels, texture_bytes};
+    use egui_wgpu::wgpu;
+
+    /// What `MaterialArrays::gpu_bytes` computes, without a device.
+    fn material_array_bytes(side: u32, layers: u32) -> u64 {
+        let side = side.max(1);
+        let mips = mip_levels(side, side);
+        let one = |f| texture_bytes(f, [side, side], 1, mips);
+        u64::from(layers.max(1))
+            * (one(wgpu::TextureFormat::Rgba8Unorm)
+                + one(wgpu::TextureFormat::Rgba8Unorm)
+                + one(wgpu::TextureFormat::Rg8Unorm))
+    }
+
+    #[test]
+    fn rg8_costs_two_bytes_a_texel_not_four() {
+        // The emission array is Rg8Unorm. Counting it as RGBA8 overstated it
+        // by half again.
+        assert_eq!(texture_bytes(wgpu::TextureFormat::Rg8Unorm, [64, 64], 1, 1), 64 * 64 * 2);
+        assert_eq!(texture_bytes(wgpu::TextureFormat::Rgba8Unorm, [64, 64], 1, 1), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn a_one_layer_placeholder_array_is_tiny() {
+        // The arrays start at 1x1x1 before any pack loads; reporting megabytes
+        // there would be its own lie.
+        let b = material_array_bytes(1, 1);
+        assert_eq!(b, 4 + 4 + 2, "one texel per array: {b}");
+    }
+
+    #[test]
+    fn a_loaded_array_counts_every_layer_and_mip() {
+        let side = 512u32;
+        let layers = 24u32;
+        let mips = mip_levels(side, side);
+        assert_eq!(mips, 10, "512 -> 1 is ten levels");
+        // One RGBA8 chain: 512² + 256² + … + 1² texels, 4 bytes each.
+        let texels: u64 = (0..mips).map(|l| {
+            let s = u64::from((side >> l).max(1));
+            s * s
+        }).sum();
+        let expect = u64::from(layers) * texels * (4 + 4 + 2);
+        assert_eq!(material_array_bytes(side, layers), expect);
+        // And it is the size that makes this pool worth naming: tens of MB.
+        assert!(expect > 20_000_000, "{expect} bytes");
+    }
+
+    #[test]
+    fn doubling_the_layers_doubles_the_bytes() {
+        let a = material_array_bytes(256, 8);
+        let b = material_array_bytes(256, 16);
+        assert_eq!(b, a * 2);
+    }
+
+    #[test]
+    fn a_part_texture_slot_counts_its_whole_mip_chain() {
+        // 1024² RGBA8 with all eleven levels: the number a single big decal
+        // costs on the GPU, against the 0.0 the loose-pixel row showed once
+        // its CPU copy had been released.
+        let b = texture_bytes(wgpu::TextureFormat::Rgba8UnormSrgb, [1024, 1024], 1, 11);
+        assert_eq!(b, 5_592_404);
+        assert!(b > 5_000_000);
+    }
+
+    #[test]
+    fn a_surface_appearance_slot_adds_its_two_extra_textures() {
+        // add_texture_surface uploads colour + a normal/roughness/metalness
+        // map + an optional emissive mask; all three are RGBA8.
+        let colour = texture_bytes(wgpu::TextureFormat::Rgba8UnormSrgb, [512, 512], 1, 10);
+        let surface = texture_bytes(wgpu::TextureFormat::Rgba8Unorm, [512, 512], 1, 10);
+        let mask = texture_bytes(wgpu::TextureFormat::Rgba8Unorm, [256, 256], 1, 1);
+        assert_eq!(colour, surface);
+        assert_eq!(colour + surface + mask, 2 * colour + 256 * 256 * 4);
     }
 }

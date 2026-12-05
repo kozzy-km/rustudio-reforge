@@ -25,6 +25,21 @@ pub struct WireCache {
     builds: u32,
 }
 
+/// Whether this frame is driven by a UI-only animation, reading **both** of
+/// `motion`'s slots. The chrome panels draw before the viewport, so on the first
+/// frame of a ribbon height chase `next` is already set while `current` is not;
+/// reading only `current` held the render target one frame late, and that frame
+/// rebuilt every scene texture at an intermediate size. OR-ing the slots keeps
+/// the signal order-independent and inclusive at both ends of the motion.
+///
+/// `motion` lives in the editor crate, so the keys are read directly here.
+fn ui_anim_now(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("rforge_ui_anim_current")).unwrap_or(false)
+            || d.get_temp::<bool>(egui::Id::new("rforge_ui_anim_next")).unwrap_or(false)
+    })
+}
+
 impl WireCache {
     fn refresh(&mut self, doc: &rustudio_core::doc::Document) {
         // The document id is part of the key: two freshly opened places can
@@ -2375,9 +2390,7 @@ impl Game {
         // its syncs. `terrain_dirty` is left set rather than consumed, so the
         // next fresh frame still picks it up.
         if !self.is_playing() {
-            let ui_anim = ctx.data(|d| {
-                d.get_temp::<bool>(egui::Id::new("rforge_ui_anim_current")).unwrap_or(false)
-            });
+            let ui_anim = ui_anim_now(ctx);
             let sep_dragged = ctx.data(|d| {
                 d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false)
             });
@@ -2443,9 +2456,7 @@ impl Game {
         // A frame that reused the cached scene texture, or drew at a size held
         // for an animation, did not render the world: it is not a sample of the
         // viewport's cost (src/motion.rs, and `hold_size` below).
-        let ui_only_frame = ctx.data(|d| {
-            d.get_temp::<bool>(egui::Id::new("rforge_ui_anim_current")).unwrap_or(false)
-        }) || ctx.data(|d| {
+        let ui_only_frame = ui_anim_now(ctx) || ctx.data(|d| {
             d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false)
         });
         // The user's setting can change at runtime; pick it up without rebuilding.
@@ -2569,7 +2580,7 @@ impl Game {
         // last rendered scene texture instead of re-rendering it on the GPU every
         // frame. Only while the doc + camera signature still matches, so a moved
         // camera or an edited document always forces a fresh render.
-        let ui_anim = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rforge_ui_anim_current")).unwrap_or(false));
+        let ui_anim = ui_anim_now(ctx);
         let scene_sig = (self.doc.journal_end(), self.cam.pos, self.cam.forward());
         let reuse_ui_anim = ui_anim && !playing && self.ui_anim_sig == Some(scene_sig);
         // Hold the render target for the *whole* animation, not only the frames
@@ -2587,6 +2598,7 @@ impl Game {
         }
         self.last_render_scale = scale;
         self.last_render_target = size;
+        let chrome_animating = hold_size;
         // A1/A2: decide first whether this frame will reuse the cached scene
         // texture. When it does, everything below — the lighting gather and its
         // GPU uploads, the environment probe's CPU raycasts, the whole render —
@@ -2622,6 +2634,7 @@ impl Game {
             match (self.renderer.as_mut(), self.render_state.as_ref()) {
                 (Some(r), Some(rs)) => {
                     r.defer_postfx = !no_world_gui_or_fx;
+                    r.chrome_animating = chrome_animating;
                     r.render(
                     rs,
                     size,
@@ -2654,6 +2667,15 @@ impl Game {
         // animation frame can tell whether it is still safe to reuse it.
         if cached_drag_tex.is_none() && tex.is_some() {
             self.ui_anim_sig = Some(scene_sig);
+        }
+        // What was actually drawn, not what was asked for: the renderer holds
+        // its target while a resize settles, and the HUD, the pixel budget and
+        // the next frame's hold all have to agree with the texture on screen.
+        if let Some(r) = self.renderer.as_ref() {
+            let actual = r.target_size();
+            if actual[0] > 0 && actual[1] > 0 {
+                self.last_render_target = actual;
+            }
         }
         // The scene's own CPU cost, measured on every preset: the resolution
         // governor needs it to tell a render-bound frame from an idle one. In

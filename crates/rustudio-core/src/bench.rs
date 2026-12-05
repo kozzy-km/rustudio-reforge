@@ -163,6 +163,47 @@ pub fn totals_with_calls() -> Vec<(&'static str, f64, u64)> {
     SECTIONS.with(|s| s.borrow().iter().map(|e| (e.0, e.1, e.2)).collect())
 }
 
+/// A `count: ` section is a **counter**, not a duration. `add(name, value, 1)`
+/// accumulates a reading (the quality level, a tier flag, a rebuild tally), and
+/// printing that sum as "4452.0 ms" is a lie the reader cannot see through.
+/// Counters are listed apart from the timings, with their mean reading.
+pub fn is_counter(name: &str) -> bool {
+    name.starts_with("count: ")
+}
+
+/// The counter's name without the `count: ` marker.
+pub fn counter_name(name: &str) -> &str {
+    name.strip_prefix("count: ").unwrap_or(name)
+}
+
+/// One Timings row, formatted the same way on screen and in the copied report.
+///
+/// Timings show total ms, ms/call and the call count. Counters show the mean
+/// reading and how many readings went into it -- never milliseconds, because
+/// there were none.
+pub fn format_total(name: &str, total: f64, calls: u64) -> String {
+    let mean = if calls > 0 { total / calls as f64 } else { 0.0 };
+    if is_counter(name) {
+        format!("{:<30} {:>9.2} avg  x{calls}", counter_name(name), mean)
+    } else {
+        format!("{name:<30} {total:>9.1} ms  {mean:>7.3}/call  x{calls}")
+    }
+}
+
+/// Split the totals into (timings, counters), each sorted for its own reading:
+/// timings by cost descending, counters by name so they stay put between
+/// captures instead of jumping around as their values change.
+pub fn split_totals() -> (Vec<(&'static str, f64, u64)>, Vec<(&'static str, f64, u64)>) {
+    let mut timings = Vec::new();
+    let mut counters = Vec::new();
+    for e in totals_with_calls() {
+        if is_counter(e.0) { counters.push(e) } else { timings.push(e) }
+    }
+    timings.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    counters.sort_by(|a, b| a.0.cmp(b.0));
+    (timings, counters)
+}
+
 // ------------------------------------------------------------ Lua timing
 
 thread_local! {
@@ -910,5 +951,63 @@ mod forced_sections_tests {
         super::set_sections_forced(false);
         assert!(!super::sections_forced());
         assert_eq!(after, before + 2, "the forced switch must actually record");
+    }
+}
+
+/// A counter is not a duration. The Dev Log used to print `count: quality level`
+/// as "4452.0 ms", which reads as a four-second cost that never happened.
+#[cfg(test)]
+mod counter_tests {
+    use super::{counter_name, format_total, is_counter};
+
+    #[test]
+    fn only_the_marked_sections_are_counters() {
+        assert!(is_counter("count: quality level"));
+        assert!(is_counter("count: target rebuilds"));
+        assert!(!is_counter("frame"));
+        assert!(!is_counter("counter: something"));
+        assert!(!is_counter("count:"));
+    }
+
+    #[test]
+    fn the_marker_is_stripped_for_display() {
+        assert_eq!(counter_name("count: tier low"), "tier low");
+        assert_eq!(counter_name("frame"), "frame");
+    }
+
+    #[test]
+    fn a_counter_never_prints_milliseconds() {
+        // The exact reading from the phone: level 1 on every one of 4452 frames.
+        let line = format_total("count: quality level", 4452.0, 4452);
+        assert!(!line.contains("ms"), "a counter has no milliseconds: {line}");
+        assert!(line.contains("quality level"));
+        assert!(line.contains("1.00"), "the mean reading, not the sum: {line}");
+        assert!(line.contains("x4452"));
+        assert!(!line.contains("4452.0"), "the sum is not a cost: {line}");
+    }
+
+    #[test]
+    fn a_timing_still_prints_total_and_per_call() {
+        let line = format_total("frame", 35040.0, 4467);
+        assert!(line.contains("ms"));
+        assert!(line.contains("/call"));
+        assert!(line.contains("x4467"));
+        assert!(line.contains("7.844"), "35040/4467 = 7.844: {line}");
+    }
+
+    #[test]
+    fn a_mean_reading_survives_a_zero_call_count() {
+        let line = format_total("count: tier low", 0.0, 0);
+        assert!(line.contains("0.00"));
+        assert!(!line.contains("NaN"));
+        assert!(!line.contains("ms"));
+    }
+
+    #[test]
+    fn a_fractional_counter_reports_the_fraction() {
+        // A tier flag that was high on a quarter of the frames reads 0.25, which
+        // is the useful answer; a sum of 1113 would not be.
+        let line = format_total("count: tier high", 1113.0, 4452);
+        assert!(line.contains("0.25"), "{line}");
     }
 }

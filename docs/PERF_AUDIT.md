@@ -1194,3 +1194,99 @@ caída de 120 a 50 fps al minimizar los paneles.
 
 Cada paso se entrega como PR independiente con sus tests y verificación de CI,
 sin pérdida de calidad de preview, como siempre.
+
+---
+
+## 12. Las caídas al cambiar de pestaña (esta rama)
+
+El reporte del teléfono después de #20 (Flat Place, Adreno 619, 413.5 MB RSS)
+trajo cuatro cosas distintas. Esta rama las trata por separado, un commit por
+tema.
+
+### 12.1 La caída al animar la cabecera
+
+**No faltaba el hold: llegaba un frame tarde.** `game_view.rs` ya sostenía
+`last_render_target` mientras la cabecera animaba, pero leía sólo el slot
+`rforge_ui_anim_current` — el frame *anterior*. Los paneles de la cinta dibujan
+antes del viewport, así que en el primer frame del chase `next` ya está marcado
+y `current` todavía no: ese frame renderizaba a un tamaño intermedio y
+`ensure_target` rehacía **todas** las texturas de escena y sus bind groups
+(~12.7 MB en el teléfono). Ahora se leen los dos slots (`ui_anim_now`), y el
+hold empieza en el primer frame que se mueve.
+
+**Y el hold sólo cubría lo que el viewport sabía que animaba.** Un resize por
+teclado, rotación o arrastre de ventana seguía reconstruyendo por frame. La
+decisión pasó al renderer (`settled_size`):
+
+- mientras el cromo anima, sostiene el tamaño sin importar cuánto dure;
+- si no, espera `RESIZE_SETTLE_FRAMES` (3) frames tranquilos **al mismo tamaño**
+  antes de reconstruir una vez;
+- un cambio de área mayor a `RESIZE_MAX_AREA_RATIO` (2×) o un cambio de MSAA
+  reconstruye en el acto: una rotación nunca se estira.
+
+La animación se conserva; la imagen se estira sub-píxel ~0.27 s y calza exacta
+al asentar. `ensure_target` ahora mide y cuenta cada reconstrucción
+(`r_target_rebuild`, `count: target rebuilds`), así que el próximo reporte dice
+cuántas hubo en vez de dejarlo a inferencia. `last_render_target` informa lo que
+se dibujó, no lo que se pidió.
+
+Nota de lectura del reporte: **`dock_panels` (3.633 ms) contiene `viewport`
+(3.416 ms)** — no es un costo independiente. Sumar ambos duplicaba el viewport.
+
+### 12.2 Dos mentiras del Dev Log
+
+- **`count: quality level` no son milisegundos.** Es `bench::add(nombre, valor,
+  1)`: una lectura por frame. Mostrar la suma como «4452.0 ms» inventaba un costo
+  de cuatro segundos. Los contadores van en su propio bloque, con su lectura
+  media (`quality level  1.00 avg  x4452`), y `bench::format_total` arma la fila
+  para la pantalla, el botón *Copy timings* y el reporte completo — los tres
+  tienen que decir lo mismo.
+- **`onTrimMemory level 20` es `UI_HIDDEN`, no presión de memoria.** El 20 se
+  manda cuando la UI deja de verse (app al fondo, teclado, panel de
+  notificaciones) y el 40 es `BACKGROUND`; ninguno dice nada sobre memoria
+  libre. El teléfono los registró a 188 MB y 411 MB con 2825 MB disponibles y un
+  umbral de 216 MB. Sin embargo ambos enganchaban `LOW_MEMORY`, que arma el
+  back-off de streaming. Peor: `log_trim` llamaba `take_low_memory()` en nivel
+  ≥ 20 y **tiraba la respuesta**, tragándose un aviso real que llegara junto al
+  `UI_HIDDEN`; y la relectura de `MemoryInfo.low` sólo corría cuando el RSS
+  cruzaba un escalón de 256 MB, así que el flag quedaba armado minutos después
+  de pasada la presión. Ahora sólo engancha nivel ≥ 60 (o `MemoryInfo.low` en
+  vivo), el aviso queda para `tick`, y la lectura viva se toma en **cada** vuelta
+  del cadencia de un segundo que ya existía. Los avisos de ciclo de vida se
+  registran como eventos, no como warnings, y se nombran.
+
+### 12.3 Los 294.1 MB sin atribuir
+
+El contador de píxeles sueltos sólo ve los píxeles decodificados **antes** de
+subirlos; una vez subida la textura y liberada su copia en RAM, contaba cero.
+El pool más grande de un lugar texturado era invisible. Cinco pools que no se
+contaban en absoluto:
+
+| Fila nueva | Qué cuenta |
+| --- | --- |
+| `Part textures (GPU)` | texturas subidas con sus mips, mapas de SurfaceAppearance y máscaras emisivas |
+| `Material arrays (GPU)` | los arrays de albedo, surface y emission de Studio, cada capa y mip |
+| `Material packs (CPU)` | previews de color y constantes retenidas en RAM |
+| `Terrain & grass (GPU)` | buffers de vértices de terreno y pasto, incluido el pool reciclado |
+| `Instances (GPU)` | buffers de instancias por frame y estáticas |
+
+Los arrays de material reusan `texture_bytes` en vez de repetir la aritmética,
+y ese helper tenía `Rg8Unorm` a 4 B/px: el array de emission es de 2, así que se
+sobrestimaba en la mitad otra vez. Arreglado, con test.
+
+### 12.4 Trabajo por frame que no hacía nada
+
+- **`gpu_timing_end_frame` (0.436 ms/frame)** resolvía queries, hacía
+  `device.poll` y recorría el anillo de read-back incluso cuando el frame no
+  escribió ningún timestamp. Y **cada frame que reusa la textura cacheada no
+  escribe ninguno**: durante la animación de la cabecera esto era overhead puro
+  justo en los frames que ya venían apretados. Ahora se rastrea si se escribió un
+  timestamp y cuántos read-backs están pendientes; con ambos vacíos vuelve antes
+  del mutex. `last`/`encoder_start` ya están en `None` en ese estado, así que
+  saltearlo es equivalente, no aproximado.
+- **`plugin_tick` (0.435 ms/frame)** tomaba un lock de escritura sobre el global
+  de estado del editor que leen los hilos de plugins, cada tick, para guardar
+  valores que sólo cambian cuando el usuario toca la barra. Ahora sólo cuando
+  difieren.
+
+Ninguno de los dos pierde calidad: se saltea trabajo cuyo resultado nadie lee.

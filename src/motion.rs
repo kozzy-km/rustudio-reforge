@@ -144,6 +144,21 @@ pub fn ui_anim_frame(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(Id::new("rforge_ui_anim_current")).unwrap_or(false))
 }
 
+/// Whether an animation has marked *this* frame already. The chrome panels draw
+/// before the viewport, so on the first frame of a ribbon height chase this is
+/// true while `ui_anim_frame` is still false. OR-ing the two slots is what makes
+/// the target hold start on the first moving frame instead of one frame late —
+/// that late frame was a full render-target rebuild at an intermediate size.
+pub fn ui_anim_marked(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new("rforge_ui_anim_next")).unwrap_or(false))
+}
+
+/// Either slot: the frame is animating, whether the mark landed before or after
+/// the viewport drew. Order-independent, and inclusive at both ends.
+pub fn ui_anim_now(ctx: &Context) -> bool {
+    ui_anim_frame(ctx) || ui_anim_marked(ctx)
+}
+
 /// End-of-frame swap: this frame's marks become the next frame's signal, and the
 /// marks reset. Call once per frame after every animation driver has run.
 pub fn end_ui_anim_frame(ctx: &Context) {
@@ -640,11 +655,45 @@ mod tests {
     }
 
     #[test]
+    fn ui_anim_now_sees_the_mark_on_the_frame_it_lands() {
+        let _pin = test_support::pin(true);
+        let c = Context::default();
+        assert!(!ui_anim_now(&c));
+        // The ribbon draws before the viewport, so this is the state the
+        // viewport sees on the *first* frame of a height chase. Reading only
+        // `current` missed it and rebuilt the render target at an intermediate
+        // size -- the tab-switch dip.
+        mark_ui_anim(&c);
+        assert!(!ui_anim_frame(&c), "the previous-frame slot is still clear");
+        assert!(ui_anim_now(&c), "but this frame is already animating");
+        end_ui_anim_frame(&c);
+        assert!(ui_anim_now(&c), "and it stays animating across the swap");
+        end_ui_anim_frame(&c);
+        assert!(!ui_anim_now(&c), "and clears once the motion settles");
+    }
+
+    #[test]
+    fn ui_anim_now_is_order_independent() {
+        let _pin = test_support::pin(true);
+        let c = Context::default();
+        // Marked after the viewport drew (a panel below it in the frame): the
+        // previous-frame slot carries it, and the answer is the same.
+        mark_ui_anim(&c);
+        end_ui_anim_frame(&c);
+        let after = ui_anim_now(&c);
+        let c2 = Context::default();
+        mark_ui_anim(&c2);
+        let before = ui_anim_now(&c2);
+        assert!(after && before, "either slot means the frame is animating");
+    }
+
+    #[test]
     fn motion_off_never_marks_a_ui_anim_frame() {
         let _pin = test_support::pin(false);
         let c = Context::default();
         mark_ui_anim(&c);
         end_ui_anim_frame(&c);
         assert!(!ui_anim_frame(&c), "with animations off the viewport always renders");
+        assert!(!ui_anim_now(&c), "and the viewport never holds its target");
     }
 }

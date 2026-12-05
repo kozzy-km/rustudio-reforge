@@ -102,17 +102,25 @@ fn device_line() -> String {
 /// any redundant `LOW_MEMORY` flag from the same event so [`tick`] does not
 /// double-trim in the same frame.
 pub fn log_trim(level: i32, critical: bool) {
-    if level >= 20 {
-        let _ = super::lifecycle::take_low_memory();
-    }
+    // This used to call `take_low_memory()` at level >= 20, which *consumed* a
+    // pending genuine low-memory notice and threw the answer away -- so a real
+    // warning arriving alongside a UI_HIDDEN was silently swallowed. The notice
+    // belongs to `tick`, which acts on it.
     let mb = resident_mb().unwrap_or(0);
-    log::info!(
-        "memory: trimmed caches for onTrimMemory(level={level}, critical={critical}) at {mb} MB resident"
+    let name = rustudio_core::platform::trim_level_name(level);
+    let pressure = rustudio_core::platform::trim_is_pressure(level, false);
+    // A lifecycle notice is an event, not a warning: saying "warn" for the app
+    // being hidden is what made the log read like a memory problem.
+    let what = format!(
+        "Android onTrimMemory {name} ({level}) at {mb} MB resident: caches trimmed{}",
+        if pressure { ", memory pressure" } else { ", lifecycle notice (not memory pressure)" }
     );
-    rustudio_core::dev_log::warn(
-        rustudio_core::dev_log::Area::Memory,
-        format!("Android onTrimMemory level {level} (critical={critical}) at {mb} MB resident: caches trimmed"),
-    );
+    log::info!("memory: {what} (critical={critical})");
+    if pressure {
+        rustudio_core::dev_log::warn(rustudio_core::dev_log::Area::Memory, what);
+    } else {
+        rustudio_core::dev_log::event(rustudio_core::dev_log::Area::Memory, what);
+    }
 }
 
 /// Once a frame: logs the resident size when it has moved a step (the
@@ -148,6 +156,14 @@ pub fn tick(doing: &str) {
         None => true,
         Some((last, _)) => mb >= last + STEP_UP_MB || mb + STEP_DOWN_MB <= last,
     };
+    // The pressure flag has to be able to go back down, and onTrimMemory only
+    // ever reports it rising. `MemoryInfo.low` is the live answer, read on the
+    // same once-a-second cadence this watch already keeps -- and read on *every*
+    // tick of that cadence, not only when the size crosses a 256 MB step, or the
+    // flag stays armed for minutes after the pressure has passed.
+    if let Some(d) = device_memory() {
+        rustudio_core::platform::set_low_memory_hint(d.low);
+    }
     if !line {
         return;
     }
@@ -167,11 +183,5 @@ pub fn tick(doing: &str) {
         rustudio_core::dev_log::Area::Memory,
         format!("{mb} MB resident{change}{doing}{device}"),
     );
-    // The pressure flag has to be able to go back down, and onTrimMemory only
-    // ever reports it rising. `MemoryInfo.low` is the live answer, read on the
-    // same once-a-second cadence this watch already keeps.
-    if let Some(d) = device_memory() {
-        rustudio_core::platform::set_low_memory_hint(d.low);
-    }
     w.logged = Some((mb, now));
 }

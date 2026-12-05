@@ -156,7 +156,10 @@ pub fn on_trim_memory(level: i32) {
         TRIM_LEVEL.fetch_max(level, Ordering::SeqCst);
         rustudio_core::heap::trim();
     }
-    if level >= 20 {
+    // Only real pressure latches the flag. UI_HIDDEN (20) and BACKGROUND (40)
+    // are lifecycle notices -- the app was hidden, not short of memory -- and
+    // arming this for them backed streaming off for the rest of the session.
+    if rustudio_core::platform::trim_is_pressure(level, false) {
         LOW_MEMORY.store(true, Ordering::SeqCst);
     }
 }

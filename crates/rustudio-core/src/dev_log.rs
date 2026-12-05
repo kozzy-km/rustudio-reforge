@@ -242,6 +242,11 @@ pub const MEM_KEYS: &[(&str, &str)] = &[
     ("Panel snapshots", "Retained paint of inactive docked panels (Explorer / Properties / Output)."),
     ("Texture pixels (loose)", "Decoded image pixels held in RAM before upload, capped by the texture cache."),
     ("Meshes", "GPU vertex + index slabs holding every loaded mesh."),
+    ("Part textures (GPU)", "Uploaded part textures with their mip chains, SurfaceAppearance maps and emissive masks."),
+    ("Material arrays (GPU)", "Studio's material albedo, surface and emission arrays, every layer and mip."),
+    ("Material packs (CPU)", "Material packs' retained colour previews and shader constants in RAM."),
+    ("Terrain & grass (GPU)", "Terrain and decoration-grass vertex buffers, including the recycled pool."),
+    ("Instances (GPU)", "Per-frame and static instance buffers."),
     ("Luau heaps", "Play VM heaps (server + client); 0 while not playing."),
     ("Output log", "The Output panel's retained lines."),
     ("Dev Log buffer", "This console's own capped text."),
@@ -363,14 +368,20 @@ pub fn report_text() -> String {
     }
     out.push_str(&format!("{:<22} {:>10}\n", "Unattributed", fmt_bytes(rest)));
     out.push_str("\n-- Timings (cumulative ms; only while the Dev Log page is open) --\n");
-    let mut totals = crate::bench::totals_with_calls();
-    totals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    for (name, ms, calls) in &totals {
-        let per = if *calls > 0 { ms / *calls as f64 } else { 0.0 };
-        out.push_str(&format!("{name:<30} {ms:>9.1} ms  {per:>7.3}/call  x{calls}\n"));
+    let (timings, counters) = crate::bench::split_totals();
+    for (name, ms, calls) in &timings {
+        out.push_str(&crate::bench::format_total(name, *ms, *calls));
+        out.push('\n');
     }
-    if totals.is_empty() {
+    if timings.is_empty() && counters.is_empty() {
         out.push_str("(none: section timing is off unless the Dev Log page is open)\n");
+    }
+    if !counters.is_empty() {
+        out.push_str("\n-- Counters (mean reading, not milliseconds) --\n");
+        for (name, total, calls) in &counters {
+            out.push_str(&crate::bench::format_total(name, *total, *calls));
+            out.push('\n');
+        }
     }
     out.push_str("\n-- Console --\n");
     for e in entries() {

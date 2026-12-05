@@ -145,6 +145,41 @@ pub fn low_memory_hint() -> bool {
     LOW_MEMORY_HINT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What an Android `ComponentCallbacks2.onTrimMemory` level actually means.
+///
+/// The levels are not a scale of pressure: 20 is `UI_HIDDEN`, sent when the UI
+/// stops being visible (the app is backgrounded, the notification shade is
+/// pulled down, the keyboard takes over), and 40 is `BACKGROUND`. Neither says
+/// anything about how much memory is left. Reading them as pressure made the
+/// Dev Log announce a memory warning every time the app was merely hidden.
+pub fn trim_level_name(level: i32) -> &'static str {
+    match level {
+        5 => "RUNNING_MODERATE",
+        10 => "RUNNING_LOW",
+        15 => "RUNNING_CRITICAL",
+        20 => "UI_HIDDEN",
+        40 => "BACKGROUND",
+        60 => "MODERATE",
+        80 => "COMPLETE",
+        _ => "unknown",
+    }
+}
+
+/// Whether an `onTrimMemory` level reports real memory pressure.
+///
+/// Only `MODERATE` (60) and `COMPLETE` (80) do: the system is asking for memory
+/// back because it is short of it. `UI_HIDDEN` (20) and `BACKGROUND` (40) are
+/// lifecycle notices, and treating them as pressure armed the streaming
+/// back-off -- and, because the flag is sticky, kept it armed -- for a session
+/// in which nothing was wrong. The foreground `RUNNING_*` levels still trim
+/// caches on their own throttled path; they do not latch this flag.
+///
+/// `Activity.onLowMemory` is a separate, unambiguous signal and always counts;
+/// so does a live `MemoryInfo.lowMemory`, which the caller passes in `device_low`.
+pub fn trim_is_pressure(level: i32, device_low: bool) -> bool {
+    device_low || level >= 60
+}
+
 /// The 1-minute load average as text, "?" where unknown.
 pub fn load_average() -> String {
     // (Bionic only has getloadavg from API 29, so Android reads nothing.)
@@ -366,5 +401,60 @@ mod statm_tests {
         assert!(super::low_memory_hint());
         super::set_low_memory_hint(false);
         assert!(!super::low_memory_hint());
+    }
+}
+
+/// `onTrimMemory` levels are lifecycle notices as often as they are pressure.
+/// These pin which is which, because getting it wrong throttled streaming for
+/// a whole session after the app was merely hidden once.
+#[cfg(test)]
+mod trim_level_tests {
+    use super::{trim_is_pressure, trim_level_name};
+
+    #[test]
+    fn ui_hidden_is_not_memory_pressure() {
+        // The level the phone logged twice, at 188 MB and 411 MB resident, on a
+        // device with 2825 MB available and a 216 MB threshold.
+        assert_eq!(trim_level_name(20), "UI_HIDDEN");
+        assert!(!trim_is_pressure(20, false));
+        assert_eq!(trim_level_name(40), "BACKGROUND");
+        assert!(!trim_is_pressure(40, false));
+    }
+
+    #[test]
+    fn moderate_and_complete_are_pressure() {
+        assert_eq!(trim_level_name(60), "MODERATE");
+        assert_eq!(trim_level_name(80), "COMPLETE");
+        assert!(trim_is_pressure(60, false));
+        assert!(trim_is_pressure(80, false));
+    }
+
+    #[test]
+    fn a_live_low_memory_reading_overrides_the_level() {
+        // MemoryInfo.lowMemory is the system's own answer and outranks a
+        // lifecycle notice in either direction.
+        assert!(trim_is_pressure(20, true));
+        assert!(trim_is_pressure(5, true));
+        assert!(!trim_is_pressure(20, false));
+    }
+
+    #[test]
+    fn the_foreground_levels_do_not_latch_the_flag() {
+        // RUNNING_CRITICAL still trims caches on its own throttled path; it must
+        // not latch the sticky hint that backs streaming off.
+        assert_eq!(trim_level_name(15), "RUNNING_CRITICAL");
+        assert!(!trim_is_pressure(15, false));
+        assert!(!trim_is_pressure(10, false));
+        assert!(!trim_is_pressure(5, false));
+    }
+
+    #[test]
+    fn every_named_level_is_named_and_unknown_ones_say_so() {
+        for l in [5, 10, 15, 20, 40, 60, 80] {
+            assert_ne!(trim_level_name(l), "unknown", "level {l}");
+        }
+        assert_eq!(trim_level_name(0), "unknown");
+        assert_eq!(trim_level_name(99), "unknown");
+        assert_eq!(trim_level_name(-1), "unknown");
     }
 }

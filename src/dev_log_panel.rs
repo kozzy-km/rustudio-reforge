@@ -340,6 +340,21 @@ impl DevLogPanel {
         }
     }
 
+    /// One Timings row, click to copy. `bench::format_total` builds the text, so
+    /// the screen and the copied report cannot disagree about what a number is.
+    fn timing_row(&mut self, ui: &mut Ui, w: f32, line: String) {
+        let t = crate::studio_ui::theme::current();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 3.0, t.hover);
+        }
+        paint_clipped(ui, r.shrink2(Vec2::new(4.0, 0.0)), &line, t.text_dim);
+        if resp.clicked() {
+            ui.ctx().copy_text(line);
+            self.copied = Some(Instant::now());
+        }
+    }
+
     fn timings(&mut self, ui: &mut Ui) {
         let t = crate::studio_ui::theme::current();
         ui.label(
@@ -369,30 +384,28 @@ impl DevLogPanel {
             .size(SMALL)
             .color(t.text_dim),
         );
-        let mut totals = rustudio_core::bench::totals_with_calls();
-        totals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let (timings, counters) = rustudio_core::bench::split_totals();
         let w = ui.available_width();
         egui::ScrollArea::vertical()
             .id_salt("dev_log_timings")
             .auto_shrink([false, false])
             .max_height(320.0)
             .show(ui, |ui| {
-                for (name, ms, calls) in &totals {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 3.0, t.hover);
-                    }
-                    // ms/call beside the total: "slow once" and "cheap, every
-                    // frame" are different problems.
-                    let per = if *calls > 0 { ms / *calls as f64 } else { 0.0 };
-                    let line = format!("{name:<30} {ms:>9.1} ms  {per:>7.3}/call  x{calls}");
-                    paint_clipped(ui, r.shrink2(Vec2::new(4.0, 0.0)), &line, t.text_dim);
-                    if resp.clicked() {
-                        ui.ctx().copy_text(line);
-                        self.copied = Some(Instant::now());
+                for (name, ms, calls) in &timings {
+                    self.timing_row(ui, w, rustudio_core::bench::format_total(name, *ms, *calls));
+                }
+                if !counters.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(rustudio_core::i18n::t("Counters (mean reading, not milliseconds)"))
+                            .size(SMALL)
+                            .color(t.text_muted),
+                    );
+                    for (name, total, calls) in &counters {
+                        self.timing_row(ui, w, rustudio_core::bench::format_total(name, *total, *calls));
                     }
                 }
-                if totals.is_empty() {
+                if timings.is_empty() && counters.is_empty() {
                     ui.label(
                         egui::RichText::new(rustudio_core::i18n::t("No sections measured yet — interact with the app and they appear."))
                             .size(SMALL)
@@ -404,14 +417,18 @@ impl DevLogPanel {
             .button(egui::RichText::new(rustudio_core::i18n::t("Copy timings")).size(FONT))
             .clicked()
         {
-            let text = totals
+            let mut lines: Vec<String> = timings
                 .iter()
-                .map(|(n, ms, calls)| {
-                    let per = if *calls > 0 { ms / *calls as f64 } else { 0.0 };
-                    format!("{n:<30} {ms:>9.1} ms  {per:>7.3}/call  x{calls}")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+                .map(|(n, ms, calls)| rustudio_core::bench::format_total(n, *ms, *calls))
+                .collect();
+            if !counters.is_empty() {
+                lines.push(String::new());
+                lines.push(rustudio_core::i18n::t("Counters (mean reading, not milliseconds)").to_string());
+                for (n, total, calls) in &counters {
+                    lines.push(rustudio_core::bench::format_total(n, *total, *calls));
+                }
+            }
+            let text = lines.join("\n");
             ui.ctx().copy_text(text);
             self.copied = Some(Instant::now());
         }

@@ -179,7 +179,7 @@ impl Editor {
             // normally for the duration of the animation (one tessellation, like
             // a plain egui panel) and keep the previous snapshot so a stationary
             // panel can still replay and the cache refreshes once motion settles.
-            if crate::motion::ui_anim_frame(&ctx) {
+            if crate::motion::ui_anim_now(&ctx) {
                 let _a = rustudio_core::bench::scope("panel_anim_draw");
                 draw(self, ui);
                 *self.panel_slot(tab) = saved;

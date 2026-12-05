@@ -19,7 +19,7 @@ use super::*;
 
 /// The editor's settings the Studio services report; the editor updates it
 /// (play.rs, each Play frame).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorState {
     pub snap_move: bool,
     pub move_inc: f32,

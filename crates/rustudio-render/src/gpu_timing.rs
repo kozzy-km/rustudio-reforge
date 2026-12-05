@@ -11,7 +11,7 @@
 //! TIMESTAMP_QUERY_INSIDE_ENCODERS. Automatic quality uses the scene's
 //! encoder start and end timestamps in both timing modes.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui_wgpu::wgpu;
@@ -27,6 +27,13 @@ fn benchmark_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_GPU_TIMING").is_some())
 }
+
+/// Whether a timestamp was written since the last `end_frame`.
+static RECORDED: AtomicBool = AtomicBool::new(false);
+/// Read-back slots waiting on the GPU. While this is zero and nothing was
+/// recorded, `end_frame` has no work at all: no queries to resolve, no buffer to
+/// collect, and nothing for a `device.poll` to advance.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 /// The adaptive resolution governor (G2) needs the scene span too, and it runs
@@ -182,6 +189,7 @@ fn write(st: &mut State, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
     let i = slot.used;
     encoder.write_timestamp(&slot.set, i);
     slot.used += 1;
+    RECORDED.store(true, Ordering::Relaxed);
     Some(i)
 }
 
@@ -217,6 +225,17 @@ pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
     st.last = Some(i);
 }
 
+/// Whether `end_frame` has nothing to do: no timestamp was written this frame
+/// and no read-back is outstanding. Then there are no queries to resolve, no
+/// buffer to collect, and nothing a `device.poll` could advance.
+///
+/// Every frame that reuses the cached scene texture writes no timestamps, so
+/// during a chrome animation this is true on *every* frame -- which is where
+/// the poll and the ring scan were being paid for nothing.
+fn end_frame_is_idle(recorded: bool, in_flight: usize) -> bool {
+    !recorded && in_flight == 0
+}
+
 /// Once per frame, after the frame's work is submitted: resolve this frame's
 /// queries and collect earlier frames that finished.
 pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -224,6 +243,17 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         return;
     }
     let _scope = rustudio_core::bench::scope("gpu_timing_end_frame");
+    // Nothing was timed this frame and no read-back is outstanding: skip the
+    // whole thing, `device.poll` included. This is not a rare case -- every
+    // frame that reuses the cached scene texture writes no timestamps, so
+    // during a chrome animation *every* frame landed here and paid for a
+    // GPU poll and a ring scan that could not return anything. `last` and
+    // `encoder_start` are already None (cleared by the previous end_frame, and
+    // nothing has written since), so skipping is equivalent, not approximate.
+    if end_frame_is_idle(RECORDED.swap(false, Ordering::AcqRel), IN_FLIGHT.load(Ordering::Acquire)) {
+        rustudio_core::bench::add("count: gpu timing idle skips", 1.0, 1);
+        return;
+    }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return };
     if let Some(cur) = st.cur {
@@ -235,6 +265,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             queue.submit([enc.finish()]);
             slot.cpu_ns = rustudio_core::profiler::now_ns();
             slot.state.store(MAPPING, Ordering::Release);
+            IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
             let state = slot.state.clone();
             slot.read.slice(..slot.used as u64 * 8).map_async(wgpu::MapMode::Read, move |r| {
                 state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
@@ -256,6 +287,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             slot.spans.clear();
             slot.scene_span = None;
             slot.state.store(FREE, Ordering::Release);
+            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
         if state != MAPPED {
@@ -298,6 +330,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         slot.spans.clear();
         slot.scene_span = None;
         slot.state.store(FREE, Ordering::Release);
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
     // The next free slot records the next frame; none free: that frame isn't timed.
     st.cur = st.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE && s.used == 0);
@@ -358,4 +391,54 @@ pub fn submit(
         (st.last, st.encoder_start) = saved.unwrap_or_default();
     }
     queue.submit(std::iter::once(a.finish()).chain(bufs).chain(std::iter::once(b.finish())));
+}
+
+/// The idle skip. A frame that reused the cached scene texture writes no
+/// timestamps, so during a chrome animation every frame used to pay for a GPU
+/// poll and a ring scan that could not return anything.
+#[cfg(test)]
+mod idle_skip_tests {
+    use super::end_frame_is_idle;
+
+    #[test]
+    fn a_frame_with_nothing_recorded_and_nothing_in_flight_is_idle() {
+        assert!(end_frame_is_idle(false, 0));
+    }
+
+    #[test]
+    fn a_frame_that_recorded_timestamps_is_never_skipped() {
+        // Its queries have to be resolved, or the span is lost.
+        assert!(!end_frame_is_idle(true, 0));
+        assert!(!end_frame_is_idle(true, 3));
+    }
+
+    #[test]
+    fn an_outstanding_readback_is_never_skipped() {
+        // The buffer may have landed; skipping would leave it mapped forever
+        // and the ring would run out of slots.
+        for n in 1..=4 {
+            assert!(!end_frame_is_idle(false, n), "in_flight={n}");
+        }
+    }
+
+    #[test]
+    fn an_animation_run_is_all_idle_and_the_settle_frame_is_not() {
+        // Twelve cached-reuse frames, then a fresh render. Only the last does
+        // any timing work -- but the readback it starts keeps the next frames
+        // non-idle until it lands, which is what keeps the ring draining.
+        let mut in_flight = 0usize;
+        let mut worked = 0;
+        for recorded in [false; 12].iter().chain([true].iter()) {
+            if !end_frame_is_idle(*recorded, in_flight) {
+                worked += 1;
+                if *recorded {
+                    in_flight += 1;
+                } else {
+                    in_flight = in_flight.saturating_sub(1);
+                }
+            }
+        }
+        assert_eq!(worked, 1, "eleven of twelve frames cost nothing");
+        assert_eq!(in_flight, 1, "and the readback is still tracked");
+    }
 }

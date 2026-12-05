@@ -282,6 +282,10 @@ pub struct Editor {
     /// Plugin toolbars / menus / shortcuts as the editor draws them
     /// (src/plugin_host/ui_ribbon.rs).
     pub plugin_bar: crate::plugin_host::ui_ribbon::PluginUi,
+    /// The toolbar settings last handed to the plugin API. `set_editor_state`
+    /// takes a write lock on a global plugin threads read; the values change
+    /// when the person touches the toolbar, not every tick.
+    pub last_editor_state: Option<rustudio_engine::runtime::domains::testing::EditorState>,
     /// Plugin dock widgets' panels, CoreGui over the edit viewport, and the
     /// edit-mode input plugins hear (src/plugin_host/widgets_ui.rs).
     pub plugin_ui: crate::plugin_host::widgets_ui::PluginUi,
@@ -625,6 +629,7 @@ impl RustudioApp {
             builtin_tools,
             plugin_ui: Default::default(),
             plugin_bar: Default::default(),
+            last_editor_state: None,
             #[cfg(unix)]
             control: None,
             mcp: Default::default(),
@@ -6924,6 +6929,15 @@ impl RustudioApp {
                     ed.game.renderer.as_ref().map(|r| r.mesh_bytes()).unwrap_or(0),
                 );
                 dl::set_bytes("Luau heaps", ed.game.lua_heap_bytes());
+                // The pools that scale with the place. The loose-pixel row only
+                // sees decoded pixels before upload, so a textured place showed
+                // 0.0 there while its GPU textures went unaccounted.
+                let r = ed.game.renderer.as_ref();
+                dl::set_bytes("Part textures (GPU)", r.map(|r| r.part_texture_bytes()).unwrap_or(0));
+                dl::set_bytes("Material arrays (GPU)", r.map(|r| r.material_gpu_bytes()).unwrap_or(0));
+                dl::set_bytes("Material packs (CPU)", r.map(|r| r.material_cpu_bytes()).unwrap_or(0));
+                dl::set_bytes("Terrain & grass (GPU)", r.map(|r| r.terrain_bytes()).unwrap_or(0));
+                dl::set_bytes("Instances (GPU)", r.map(|r| r.instance_bytes()).unwrap_or(0));
                 // Section timing only while the Dev Log page is actually open:
                 // a phone that is not being measured pays nothing for it. This
                 // runs every 250 ms whether the dialog is open or not, so it
